@@ -1,20 +1,18 @@
 import sys
-from PyQt6 import QtWidgets, QtCore, QtGui
+import os
+import re
+import time
+import subprocess
+import requests
+from PyQt6 import QtWidgets, QtCore
 from ui_DriveGoogleMultilinkDownloader import Ui_Form_DriveGoogleMultilinkDownloader
 from ui_AddLink import Ui_Form_AddLink
-import gdown
-import os
-import threading
-import time
-import re
-import subprocess
-# --- DriveDownloader Thread Class ---
-import os, re, time, requests
-from PyQt6 import QtCore
 
-import os, re, time, requests
-from PyQt6 import QtCore
 
+# =========================
+#  Requests-based Worker
+#  (Resume/Pause thật)
+# =========================
 class DownloadWorker(QtCore.QObject):
     finished = QtCore.pyqtSignal()
     progress_update = QtCore.pyqtSignal(int)               # % file hiện tại
@@ -29,40 +27,53 @@ class DownloadWorker(QtCore.QObject):
         self.save_path = save_path
         self._is_paused = False
         self._is_stopped = False
-        self._last_speed_emit = 0.0
 
     # ------- public controls -------
     def pause(self):
         self._is_paused = True
-        self.log_message.emit("Paused.", "INFO")
+        self.log_message.emit("⏸️ Paused.", "INFO")
 
     def resume(self):
         self._is_paused = False
-        self.log_message.emit("Resumed.", "INFO")
+        self.log_message.emit("▶️ Resumed.", "INFO")
 
     def stop(self):
         self._is_stopped = True
-        self.log_message.emit("Stopping...", "WARNING")
+        self.log_message.emit("🛑 Stopping...", "WARNING")
 
     # ------- helpers -------
+    def _filename_from_headers(self, r, default_name="downloaded"):
+        cd = r.headers.get("content-disposition", "")
+        m = re.search(r"filename\*=UTF-8''([^;]+)", cd)
+        if m:
+            try:
+                return requests.utils.unquote(m.group(1))
+            except Exception:
+                pass
+        m = re.search(r'filename="?([^"]+)"?', cd)
+        if m:
+            return m.group(1)
+        # fallback theo content-type
+        ctype = (r.headers.get("content-type") or "").lower()
+        ext = ".zip" if "zip" in ctype else ".rar" if "rar" in ctype else ".7z" if "7z" in ctype else ""
+        return default_name + ext
+
     def _gdrive_id_from_url(self, url: str) -> str | None:
-        m = re.search(r"/file/d/([^/]+)/", url)
-        if m: return m.group(1)
+        m = re.search(r"/file/d/([^/]+)/?", url)
+        if m:
+            return m.group(1)
         m = re.search(r"[?&]id=([^&]+)", url)
         return m.group(1) if m else None
-
-    def _direct_url(self, url: str) -> str:
-        fid = self._gdrive_id_from_url(url)
-        return f"https://drive.google.com/uc?export=download&id={fid}" if fid else url
 
     def _resolve_final_url_and_filename(self, s: requests.Session, url: str) -> tuple[str, str]:
         """
         Trả về (final_url, filename) có thể tải binary từ Google Drive.
         Hỗ trợ confirm qua:
-        - cookie download_warning
-        - thẻ #uc-download-link
-        - form action='https://drive.usercontent.google.com/download' + inputs
-        - href="/uc?export=download&confirm=...&id=..."
+          - cookie download_warning
+          - thẻ #uc-download-link
+          - form action='https://drive.usercontent.google.com/download' + inputs
+          - href="/uc?export=download&confirm=...&id=..."
+        Đồng thời hoạt động cho URL ngoài Drive (lấy tên từ header).
         """
         fid = self._gdrive_id_from_url(url)
         if not fid:
@@ -105,9 +116,11 @@ class DownloadWorker(QtCore.QObject):
         if html:
             # một số thông báo lỗi thường gặp
             if "download quota" in html.lower():
-                r.close(); raise RuntimeError("Google Drive quota exceeded.")
+                r.close()
+                raise RuntimeError("Google Drive quota exceeded.")
             if "Sign in" in html and "accounts.google.com" in html:
-                r.close(); raise RuntimeError("File requires login (private).")
+                r.close()
+                raise RuntimeError("File requires login (private).")
 
             # 2) TH1: thẻ uc-download-link
             m = re.search(r'id="uc-download-link".*?href="([^"]+)"', html, flags=re.S)
@@ -117,7 +130,7 @@ class DownloadWorker(QtCore.QObject):
                 ctype = (r.headers.get("content-type") or "").lower()
                 html = r.text if "text/html" in ctype else ""
 
-            # 3) TH2: FORM action tới drive.usercontent.google.com (như bạn gửi)
+            # 3) TH2: FORM action tới drive.usercontent.google.com
             if "text/html" in ctype and html:
                 fm = re.search(
                     r'<form[^>]+id="download-form"[^>]+action="([^"]+)"[^>]*>(.*?)</form>',
@@ -146,26 +159,10 @@ class DownloadWorker(QtCore.QObject):
                     r = redo(link)
 
         # Đến đây kỳ vọng là phản hồi nhị phân
-        filename = None
-        cd = r.headers.get("content-disposition") or ""
-        m = re.search(r"filename\*=UTF-8''([^;]+)", cd)
-        if m:
-            filename = requests.utils.unquote(m.group(1))
-        else:
-            m = re.search(r'filename="?([^"]+)"?', cd)
-            if m:
-                filename = m.group(1)
-        if not filename:
-            mime = (r.headers.get("content-type") or "").lower()
-            ext = ".zip" if "zip" in mime else ".rar" if "rar" in mime else ".7z" if "7z" in mime else ""
-            filename = fid + ext or fid
-
+        filename = self._filename_from_headers(r, fid)
         final_url = r.url
         r.close()
         return final_url, filename
-
-
-
 
     def _open_stream_with_resume(self, s: requests.Session, final_url: str, part_path: str):
         """
@@ -224,7 +221,7 @@ class DownloadWorker(QtCore.QObject):
 
             downloaded = start_pos
             t0 = time.time()
-            last_emit = self._last_speed_emit = 0.0
+            last_emit = 0.0
 
             def emit_progress():
                 if total_size and total_size > 0:
@@ -281,7 +278,7 @@ class DownloadWorker(QtCore.QObject):
     def run(self):
         total = len(self.links_data)
         done = 0
-        self.log_message.emit("Starting download process...", "INFO")
+        self.log_message.emit("Starting download process (RESUME mode)...", "INFO")
         os.makedirs(self.save_path, exist_ok=True)
 
         for i, (url, row) in enumerate(self.links_data, start=1):
@@ -309,21 +306,129 @@ class DownloadWorker(QtCore.QObject):
         self.finished.emit()
 
 
-    # controls
-    def pause(self):
-        self._is_paused = True
-        self.log_message.emit("Paused.", "INFO")
+# =========================
+#  Gdown-based Worker
+#  (Nhanh, không Pause)
+# =========================
+class GdownWorker(QtCore.QObject):
+    finished = QtCore.pyqtSignal()
+    progress_update = QtCore.pyqtSignal(int)
+    log_message = QtCore.pyqtSignal(str, str)
+    update_item_status = QtCore.pyqtSignal(int, str, str)
+    total_update = QtCore.pyqtSignal(str)
+    speed_update = QtCore.pyqtSignal(str)
 
-    def resume(self):
-        self._is_paused = False
-        self.log_message.emit("Resumed.", "INFO")
+    def __init__(self, links_data, save_path):
+        super().__init__()
+        self.links_data = links_data
+        self.save_path = save_path
+        self._is_stopped = False
 
     def stop(self):
         self._is_stopped = True
-        self.log_message.emit("Stopping...", "WARNING")
+        self.log_message.emit("🛑 Stopping...", "WARNING")
 
-        
-# --- Main Application Window ---
+    # pause/resume: no-op trong fast mode
+    def pause(self):  self.log_message.emit("Pause is disabled in Fast (gdown) mode.", "INFO")
+    def resume(self): self.log_message.emit("Pause is disabled in Fast (gdown) mode.", "INFO")
+
+    def _to_direct(self, url: str) -> str:
+        m = re.search(r"/file/d/([A-Za-z0-9_-]+)", url)
+        if m:
+            return f"https://drive.google.com/uc?id={m.group(1)}&export=download"
+        m = re.search(r"[?&]id=([^&]+)", url)
+        return f"https://drive.google.com/uc?id={m.group(1)}&export=download" if m else url
+
+    @QtCore.pyqtSlot()
+    def run(self):
+        total = len(self.links_data)
+        done = 0
+        os.makedirs(self.save_path, exist_ok=True)
+        self.log_message.emit("Starting download process (FAST mode via gdown)...", "INFO")
+
+        for i, (url, row) in enumerate(self.links_data, start=1):
+            if self._is_stopped:
+                break
+
+            direct = self._to_direct(url)
+            # Cho phép gdown tự đặt đúng tên -> -O <folder/>
+            out_folder = self.save_path if self.save_path.endswith(os.sep) else self.save_path + os.sep
+            cmd = [sys.executable, "-m", "gdown", direct, "-O", out_folder, "--fuzzy"]
+
+            self.progress_update.emit(0)
+            self.speed_update.emit("—")
+            self.update_item_status.emit(row, "Downloading...", "Preparing...")
+            self.log_message.emit(f"Processing link {i}/{total}: {url}", "INFO")
+
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, encoding="utf-8", errors="replace"
+            )
+            filename = None
+            try:
+                assert proc.stdout is not None
+                last_emit = 0.0
+                for line in proc.stdout:
+                    s = line.strip()
+                    if self._is_stopped:
+                        proc.terminate()
+                        raise RuntimeError("Stopped by user")
+
+                    # tên file từ "To: ..."
+                    if s.startswith("To:"):
+                        tail = s.split("To:", 1)[1].strip()
+                        filename = os.path.basename(tail.replace("\\", "/"))
+                        self.update_item_status.emit(row, "Downloading...", filename)
+                        continue
+
+                    # % tiến độ từ "39%|"
+                    m = re.match(r"^(\d+)%\|", s)
+                    if m:
+                        pct = int(m.group(1))
+                        self.progress_update.emit(pct)
+                        # tốc độ ở cuối dòng trong []
+                        msp = re.search(r"\[(.*?)\]$", s)
+                        if msp:
+                            ms = re.search(r"([0-9.]+\s*[KMG]?B/s)", msp.group(1))
+                            if ms:
+                                now = time.time()
+                                if now - last_emit >= 0.3:
+                                    self.speed_update.emit(ms.group(1).replace(" ", ""))
+                                    last_emit = now
+                        continue
+
+                    # lọc log ồn
+                    if (s == "Downloading..." or s == "" or
+                        s.startswith("From") or s.startswith("Processing") or s.startswith("Checking")):
+                        continue
+
+                    self.log_message.emit(s, "INFO")
+
+                proc.wait()
+                if proc.returncode != 0:
+                    raise RuntimeError(f"gdown exited with code {proc.returncode}")
+
+                self.progress_update.emit(100)
+                self.speed_update.emit("—")
+                shown = filename or "Downloaded file"
+                self.update_item_status.emit(row, "Completed", shown)
+                self.log_message.emit(f"✅ Downloaded: {shown}", "SUCCESS")
+                done += 1
+                self.total_update.emit(f"Total: {done}/{total}")
+
+            except Exception as e:
+                if proc and proc.poll() is None:
+                    proc.kill()
+                self.update_item_status.emit(row, "Failed", "Error")
+                self.log_message.emit(f"❌ Error: {e}", "ERROR")
+
+        self.log_message.emit(f"All downloads attempted. Successfully downloaded {done} out of {total} links.", "INFO")
+        self.finished.emit()
+
+
+# =========================
+#          Main UI
+# =========================
 class DriveDownloaderMainWindow(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
@@ -333,13 +438,13 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
         self.download_thread = None
         self.worker = None
         self.is_downloading = False
-        self.current_links_data = [] # Stores (link_text, row_index)
+        self.current_links_data = []  # Stores (link_text, row_index)
         self.ui.label_Total.setText("Total: 0/0")
-        
-        # Set default download directory and display in lineEdit
-        self.default_save_directory = os.path.join(os.path.expanduser("~"), "Downloads", "DriveGoogleDownloads")
-        os.makedirs(self.default_save_directory, exist_ok=True) # Ensure default directory exists
-        self.ui.lineEdit_DestinationFolder.setText(self.default_save_directory)
+
+        # Default download directory
+        default_save = os.path.join(os.path.expanduser("~"), "Downloads", "DriveGoogleDownloads")
+        os.makedirs(default_save, exist_ok=True)
+        self.ui.lineEdit_DestinationFolder.setText(default_save)
 
         self._connect_signals()
         self._setup_table_widget()
@@ -350,29 +455,28 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
         self.ui.pushButton_Delete.clicked.connect(self._delete_selected_link)
         self.ui.pushButton_DeleteAll.clicked.connect(self._delete_all_links)
         self.ui.pushButton_Download.clicked.connect(self._start_download)
-        
         self.ui.pushButton_Pause.clicked.connect(self._pause_download)
         self.ui.pushButton_Stop.clicked.connect(self._stop_download)
         self.ui.pushButton_SelectFolder.clicked.connect(self._browse_save_folder)
-        
-        
-        # Connect Up, Down, Edit buttons
+
+        # Up/Down/Edit
         self.ui.pushButton_Up.clicked.connect(lambda: self._move_link_in_table(-1))
         self.ui.pushButton_Down.clicked.connect(lambda: self._move_link_in_table(1))
         self.ui.pushButton_Edit.clicked.connect(self._edit_selected_link)
 
+        # Toggle chế độ resume -> cập nhật UI ngay
+        self.ui.checkBox_EnableResume.stateChanged.connect(lambda _: self._update_download_buttons_state())
+
     def _setup_table_widget(self):
-        self.ui.tableWidget_ListLinkDriveGoogle.setColumnWidth(0, 400) # Link column
-        self.ui.tableWidget_ListLinkDriveGoogle.setColumnWidth(1, 150) # Status column
-        self.ui.tableWidget_ListLinkDriveGoogle.setColumnWidth(2, 150) # ETA/Filename column
+        self.ui.tableWidget_ListLinkDriveGoogle.setColumnWidth(0, 400)  # Link
+        self.ui.tableWidget_ListLinkDriveGoogle.setColumnWidth(1, 150)  # Status
+        self.ui.tableWidget_ListLinkDriveGoogle.setColumnWidth(2, 150)  # ETA/Filename
         self.ui.tableWidget_ListLinkDriveGoogle.horizontalHeader().setStretchLastSection(True)
 
     def _open_add_link_form(self):
-        # Pass self as parent to center the dialog
-        self.add_link_window = AddLinkWindow(self) 
-        # Connect the signal from AddLinkWindow to a slot in MainWindow
+        self.add_link_window = AddLinkWindow(self)
         self.add_link_window.links_added.connect(self._add_links_to_table)
-        self.add_link_window.exec() # Use exec() for modal dialog
+        self.add_link_window.exec()
 
     def _add_links_to_table(self, new_links):
         current_row_count = self.ui.tableWidget_ListLinkDriveGoogle.rowCount()
@@ -382,97 +486,90 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
             self.ui.tableWidget_ListLinkDriveGoogle.setItem(row_index, 0, QtWidgets.QTableWidgetItem(link))
             self.ui.tableWidget_ListLinkDriveGoogle.setItem(row_index, 1, QtWidgets.QTableWidgetItem("Pending"))
             self.ui.tableWidget_ListLinkDriveGoogle.setItem(row_index, 2, QtWidgets.QTableWidgetItem("N/A"))
-            # When adding, update current_links_data
-            self.current_links_data.append((link, row_index)) 
+            self.current_links_data.append((link, row_index))
 
         self._log_message(f"Added {len(new_links)} new links to the list.", "INFO")
 
     def _delete_selected_link(self):
-        selected_rows = sorted(list(set(index.row() for index in self.ui.tableWidget_ListLinkDriveGoogle.selectedIndexes())), reverse=True)
+        table = self.ui.tableWidget_ListLinkDriveGoogle
+        selected_rows = sorted(list(set(index.row() for index in table.selectedIndexes())), reverse=True)
         if not selected_rows:
             self._log_message("No link selected to delete.", "WARNING")
             return
-        
+
         for row in selected_rows:
-            link_item = self.ui.tableWidget_ListLinkDriveGoogle.item(row, 0)
+            link_item = table.item(row, 0)
             if link_item:
                 link_text = link_item.text()
-                self.ui.tableWidget_ListLinkDriveGoogle.removeRow(row)
+                table.removeRow(row)
                 self._log_message(f"Deleted link: {link_text}", "INFO")
 
-        self._reindex_links_data() # Re-index after deletion
-        
+        self._reindex_links_data()
+
     def _reindex_links_data(self):
-        # Rebuild current_links_data from the table widget after modifications
         new_links_data = []
-        for r in range(self.ui.tableWidget_ListLinkDriveGoogle.rowCount()):
-            link_item = self.ui.tableWidget_ListLinkDriveGoogle.item(r, 0)
+        table = self.ui.tableWidget_ListLinkDriveGoogle
+        for r in range(table.rowCount()):
+            link_item = table.item(r, 0)
             if link_item:
                 link_text = link_item.text()
                 new_links_data.append((link_text, r))
         self.current_links_data = new_links_data
 
     def _move_link_in_table(self, direction):  # -1: Up, +1: Down
-            table = self.ui.tableWidget_ListLinkDriveGoogle
-            selected_rows = sorted(list(set(index.row() for index in table.selectedIndexes())))
+        table = self.ui.tableWidget_ListLinkDriveGoogle
+        selected_rows = sorted(list(set(index.row() for index in table.selectedIndexes())))
+        if not selected_rows or len(selected_rows) != 1:
+            self._log_message("Please select exactly one link to move.", "WARNING")
+            return
 
-            if not selected_rows or len(selected_rows) != 1:
-                self._log_message("Please select exactly one link to move.", "WARNING")
-                return
+        current_row = selected_rows[0]
+        new_row = current_row + direction
+        if not (0 <= new_row < table.rowCount()):
+            return
 
-            current_row = selected_rows[0]
-            new_row = current_row + direction
+        for col in range(table.columnCount()):
+            current_item = table.takeItem(current_row, col)
+            new_item = table.takeItem(new_row, col)
+            table.setItem(current_row, col, new_item)
+            table.setItem(new_row, col, current_item)
 
-            # Kiểm tra nếu vị trí mới nằm ngoài phạm vi của bảng
-            if not (0 <= new_row < table.rowCount()):
-                return
-
-            # Hoán đổi nội dung của các ô giữa hàng hiện tại và hàng mới
-            for col in range(table.columnCount()):
-                current_item = table.takeItem(current_row, col)
-                new_item = table.takeItem(new_row, col)
-
-                table.setItem(current_row, col, new_item)
-                table.setItem(new_row, col, current_item)
-            
-            # Chọn lại hàng đã được di chuyển đến vị trí mới
-            table.selectRow(new_row)
-            self._reindex_links_data()
-            self._log_message(f"Moved link from row {current_row + 1} to {new_row + 1}.", "INFO")
-
+        table.selectRow(new_row)
+        self._reindex_links_data()
+        self._log_message(f"Moved link from row {current_row + 1} to {new_row + 1}.", "INFO")
 
     def _edit_selected_link(self):
         selected_items = self.ui.tableWidget_ListLinkDriveGoogle.selectedItems()
         if not selected_items or len(selected_items) > 1:
             self._log_message("Please select exactly one link to edit.", "WARNING")
             return
-        
+
         current_row = selected_items[0].row()
         current_link_item = self.ui.tableWidget_ListLinkDriveGoogle.item(current_row, 0)
-        
+
         if current_link_item:
             old_link = current_link_item.text()
-            # QInputDialog for simple text input
-            new_link, ok = QtWidgets.QInputDialog.getText(self, "Edit Link", "Edit Google Drive Link:", 
-                                                        QtWidgets.QLineEdit.EchoMode.Normal, old_link)
-            
+            new_link, ok = QtWidgets.QInputDialog.getText(
+                self, "Edit Link", "Edit Google Drive Link:", QtWidgets.QLineEdit.EchoMode.Normal, old_link
+            )
             if ok and new_link != old_link:
                 self.ui.tableWidget_ListLinkDriveGoogle.setItem(current_row, 0, QtWidgets.QTableWidgetItem(new_link))
-                self.ui.tableWidget_ListLinkDriveGoogle.setItem(current_row, 1, QtWidgets.QTableWidgetItem("Pending")) # Reset status
-                self.ui.tableWidget_ListLinkDriveGoogle.setItem(current_row, 2, QtWidgets.QTableWidgetItem("N/A"))     # Reset ETA
-                self._reindex_links_data() # Re-index after editing
-                self._log_message(f"Edited link in row {current_row}: '{old_link}' -> '{new_link}'", "INFO")
+                self.ui.tableWidget_ListLinkDriveGoogle.setItem(current_row, 1, QtWidgets.QTableWidgetItem("Pending"))
+                self.ui.tableWidget_ListLinkDriveGoogle.setItem(current_row, 2, QtWidgets.QTableWidgetItem("N/A"))
+                self._reindex_links_data()
+                self._log_message(f"Edited row {current_row + 1}: '{old_link}' -> '{new_link}'", "INFO")
             elif ok:
                 self._log_message("Link not changed.", "INFO")
             else:
                 self._log_message("Edit cancelled.", "INFO")
 
-
     def _delete_all_links(self):
-        reply = QtWidgets.QMessageBox.question(self, 'Delete All',
-                                            "Are you sure you want to delete all links?",
-                                            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
-                                            QtWidgets.QMessageBox.StandardButton.No)
+        reply = QtWidgets.QMessageBox.question(
+            self, 'Delete All',
+            "Are you sure you want to delete all links?",
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No
+        )
         if reply == QtWidgets.QMessageBox.StandardButton.Yes:
             self.ui.tableWidget_ListLinkDriveGoogle.setRowCount(0)
             self.current_links_data = []
@@ -480,26 +577,23 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
 
     def _log_message(self, message, level="INFO"):
         self.ui.textEdit_Log.append(f"[{level}] {message}")
-        self.ui.textEdit_Log.verticalScrollBar().setValue(self.ui.textEdit_Log.verticalScrollBar().maximum()) # Auto-scroll
+        self.ui.textEdit_Log.verticalScrollBar().setValue(self.ui.textEdit_Log.verticalScrollBar().maximum())
 
     def _update_progress_bar(self, value):
         self.ui.progressBar.setValue(value)
 
     def _update_table_item_status(self, row, status, eta_or_filename):
-        # Ensure row exists before attempting to set item
-        if 0 <= row < self.ui.tableWidget_ListLinkDriveGoogle.rowCount():
-            self.ui.tableWidget_ListLinkDriveGoogle.setItem(row, 1, QtWidgets.QTableWidgetItem(status))
-            self.ui.tableWidget_ListLinkDriveGoogle.setItem(row, 2, QtWidgets.QTableWidgetItem(eta_or_filename))
+        table = self.ui.tableWidget_ListLinkDriveGoogle
+        if 0 <= row < table.rowCount():
+            table.setItem(row, 1, QtWidgets.QTableWidgetItem(status))
+            table.setItem(row, 2, QtWidgets.QTableWidgetItem(eta_or_filename))
         else:
-            self._log_message(f"Attempted to update non-existent row {row}. Link might have been deleted.", "WARNING")
-
+            self._log_message(f"Attempted to update non-existent row {row}.", "WARNING")
 
     def _browse_save_folder(self):
-        # Get initial directory from lineEdit, or default to home directory
         initial_dir = self.ui.lineEdit_DestinationFolder.text()
         if not initial_dir or not os.path.exists(initial_dir):
-            initial_dir = os.path.expanduser("~") # Fallback to home if current path is invalid
-            
+            initial_dir = os.path.expanduser("~")
         folder_selected = QtWidgets.QFileDialog.getExistingDirectory(self, "Select Destination Folder", initial_dir)
         if folder_selected:
             self.ui.lineEdit_DestinationFolder.setText(folder_selected)
@@ -515,14 +609,15 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
             self._log_message("Please select a destination folder.", "ERROR")
             return
 
-        # Luôn đồng bộ lại danh sách từ bảng
+        # Đồng bộ lại từ bảng
         self._reindex_links_data()
 
-        # CHỈ CHỌN NHỮNG LINK CẦN TẢI: Pending hoặc Failed
+        # CHỈ tải các hàng Pending hoặc Failed
         links_to_download = []
-        for r in range(self.ui.tableWidget_ListLinkDriveGoogle.rowCount()):
-            link_item   = self.ui.tableWidget_ListLinkDriveGoogle.item(r, 0)
-            status_item = self.ui.tableWidget_ListLinkDriveGoogle.item(r, 1)
+        table = self.ui.tableWidget_ListLinkDriveGoogle
+        for r in range(table.rowCount()):
+            link_item = table.item(r, 0)
+            status_item = table.item(r, 1)
             if not link_item:
                 continue
             status_text = status_item.text() if status_item else "Pending"
@@ -535,8 +630,8 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
 
         # Reset hiển thị cho các hàng sẽ tải
         for _, r in links_to_download:
-            self.ui.tableWidget_ListLinkDriveGoogle.setItem(r, 1, QtWidgets.QTableWidgetItem("Pending"))
-            self.ui.tableWidget_ListLinkDriveGoogle.setItem(r, 2, QtWidgets.QTableWidgetItem("N/A"))
+            table.setItem(r, 1, QtWidgets.QTableWidgetItem("Pending"))
+            table.setItem(r, 2, QtWidgets.QTableWidgetItem("N/A"))
 
         # Chuẩn bị UI
         self.is_downloading = True
@@ -546,9 +641,20 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
         self.ui.label_Speed.setText("Speed: —")
         self.ui.label_Total.setText(f"Total: 0/{len(links_to_download)}")
 
-        # Tạo thread & worker chỉ với các link cần tải
+        # Tạo thread & chọn worker theo checkbox
         self.download_thread = QtCore.QThread()
-        self.worker = DownloadWorker(links_to_download, save_path)
+        resume_mode = self.ui.checkBox_EnableResume.isChecked()
+        if resume_mode:
+            self.worker = DownloadWorker(links_to_download, save_path)   # requests + Range
+            self.ui.pushButton_Pause.setVisible(True)
+            self.ui.pushButton_Pause.setEnabled(True)
+            self._log_message("⚙️ Resume mode enabled (requests + Range).", "INFO")
+        else:
+            self.worker = GdownWorker(links_to_download, save_path)      # gdown nhanh
+            self.ui.pushButton_Pause.setVisible(False)
+            self.ui.pushButton_Pause.setEnabled(False)
+            self._log_message("⚡ Fast mode enabled (gdown).", "INFO")
+
         self.worker.moveToThread(self.download_thread)
 
         # Kết nối signals
@@ -558,20 +664,14 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
         self.download_thread.finished.connect(self.download_thread.deleteLater)
         self.download_thread.finished.connect(self._download_finished)
 
-        self.worker.progress_update.connect(self.ui.progressBar.setValue)
+        self.worker.progress_update.connect(self._update_progress_bar)
         self.worker.log_message.connect(self._log_message)
         self.worker.update_item_status.connect(self._update_table_item_status)
         self.worker.total_update.connect(lambda t: self.ui.label_Total.setText(t))
-        # nếu có label_Speed:
-        try:
-            self.worker.speed_update.connect(lambda s: self.ui.label_Speed.setText(f"Speed: {s}"))
-        except Exception:
-            pass
+        self.worker.speed_update.connect(lambda s: self.ui.label_Speed.setText(f"Speed: {s}"))
 
         self.download_thread.start()
         self._log_message(f"Download initiated. {len(links_to_download)} item(s).", "INFO")
-
-
 
     def _download_finished(self):
         self.is_downloading = False
@@ -579,32 +679,44 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
         self._log_message("Download process completed or stopped.", "INFO")
         self.download_thread = None
         self.worker = None
-        
+
     def _pause_download(self):
+        # Chỉ có tác dụng ở Resume mode (nút Pause đã ẩn trong Fast mode)
         if self.worker and self.is_downloading:
-            if self.worker._is_paused:
+            # xác định có attribute _is_paused không (GdownWorker vẫn có nhưng no-op)
+            if getattr(self.worker, "_is_paused", False):
                 self.worker.resume()
                 self.ui.pushButton_Pause.setText("PAUSE")
             else:
-                self.worker.pause()
-                self.ui.pushButton_Pause.setText("RESUME")
+                # Tạm gọi pause -> với GdownWorker sẽ log no-op
+                try:
+                    self.worker.pause()
+                    # Nếu là DownloadWorker thật, đổi nhãn
+                    if isinstance(self.worker, DownloadWorker):
+                        self.ui.pushButton_Pause.setText("RESUME")
+                except Exception:
+                    pass
         else:
             self._log_message("No active download to pause/resume.", "WARNING")
 
     def _stop_download(self):
         if self.worker and self.is_downloading:
-            self.worker.stop()
-            # The _download_finished will be called when the worker actually stops
+            try:
+                self.worker.stop()
+            except Exception:
+                pass
         else:
             self._log_message("No active download to stop.", "WARNING")
 
     def _update_download_buttons_state(self):
-        # Enable/disable main action buttons
         self.ui.pushButton_Download.setEnabled(not self.is_downloading)
-        self.ui.pushButton_Pause.setEnabled(self.is_downloading)
         self.ui.pushButton_Stop.setEnabled(self.is_downloading)
-        
-        # Enable/disable table modification buttons and folder selection
+
+        # Ẩn/hiện Pause theo chế độ tại thời điểm hiện tại
+        resume_mode = self.ui.checkBox_EnableResume.isChecked()
+        self.ui.pushButton_Pause.setVisible(resume_mode)
+        self.ui.pushButton_Pause.setEnabled(self.is_downloading and resume_mode)
+
         can_modify_table = not self.is_downloading
         self.ui.pushButton_Add.setEnabled(can_modify_table)
         self.ui.pushButton_Delete.setEnabled(can_modify_table)
@@ -612,45 +724,43 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
         self.ui.pushButton_Up.setEnabled(can_modify_table)
         self.ui.pushButton_Down.setEnabled(can_modify_table)
         self.ui.pushButton_Edit.setEnabled(can_modify_table)
-
         self.ui.pushButton_SelectFolder.setEnabled(can_modify_table)
         self.ui.lineEdit_DestinationFolder.setEnabled(can_modify_table)
 
-        # Reset pause button text if not downloading
         if not self.is_downloading:
-            self.ui.pushButton_Pause.setText("PAUSE") 
+            self.ui.pushButton_Pause.setText("PAUSE")  # reset nhãn
 
     def _update_total_label(self, text: str):
         self.ui.label_Total.setText(text)
 
 
-# --- Add Link Window (now a QDialog) ---
-class AddLinkWindow(QtWidgets.QDialog): # Changed from QWidget to QDialog
-    # Custom signal to emit list of links back to the main window
+# =========================
+#      Add Link dialog
+# =========================
+class AddLinkWindow(QtWidgets.QDialog):
     links_added = QtCore.pyqtSignal(list)
 
     def __init__(self, parent=None):
-        super().__init__(parent) # Pass parent for proper dialog behavior
+        super().__init__(parent)
         self.ui = Ui_Form_AddLink()
         self.ui.setupUi(self)
-        self.setFixedSize(self.size()) # Make dialog non-resizable
+        self.setFixedSize(self.size())
         self._connect_signals()
 
     def _connect_signals(self):
         self.ui.pushButton_OK.clicked.connect(self._emit_links_and_close)
         self.ui.pushButton_Cancel.clicked.connect(self.close)
+        # Không có checkbox_EnableResume ở dialog này -> không nối gì ở đây
 
     def _emit_links_and_close(self):
         links_text = self.ui.textEdit_ListLink.toPlainText()
-        if links_text.find(",") != -1:
-            links = [link.strip() for link in links_text.split(',') if link.strip()]
+        if "," in links_text:
+            links = [link.strip() for link in links_text.split(",") if link.strip()]
         else:
-            links = [link.strip() for link in links_text.split('\n') if link.strip()]
-        
+            links = [link.strip() for link in links_text.splitlines() if link.strip()]
         if links:
-            self.links_added.emit(links) # Emit the list of links
-        
-        self.accept() # Use accept() for QDialog when OK is pressed
+            self.links_added.emit(links)
+        self.accept()
 
 
 if __name__ == "__main__":

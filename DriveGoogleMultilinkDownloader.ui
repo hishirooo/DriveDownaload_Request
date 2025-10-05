@@ -21,7 +21,7 @@
   </property>
   <property name="windowIcon">
    <iconset>
-    <normaloff>icons/mingcute--download-fill.svg</normaloff>icons/mingcute--download-fill.svg</iconset>
+    <normaloff>../HishiroDownload/icons/mingcute--download-fill.svg</normaloff>../HishiroDownload/icons/mingcute--download-fill.svg</iconset>
   </property>
   <layout class="QHBoxLayout" name="horizontalLayout_10">
    <item>
@@ -79,12 +79,15 @@
            <layout class="QHBoxLayout" name="horizontalLayout_2">
             <item>
              <widget class="QPushButton" name="pushButton_Add">
+              <property name="toolTip">
+               <string>Add links</string>
+              </property>
               <property name="text">
                <string/>
               </property>
               <property name="icon">
                <iconset>
-                <normaloff>icons/subway--add.svg</normaloff>icons/subway--add.svg</iconset>
+                <normaloff>../HishiroDownload/icons/subway--add.svg</normaloff>../HishiroDownload/icons/subway--add.svg</iconset>
               </property>
               <property name="iconSize">
                <size>
@@ -96,12 +99,15 @@
             </item>
             <item>
              <widget class="QPushButton" name="pushButton_Up">
+              <property name="toolTip">
+               <string>Up</string>
+              </property>
               <property name="text">
                <string/>
               </property>
               <property name="icon">
                <iconset>
-                <normaloff>icons/fluent-emoji-flat--up-arrow.svg</normaloff>icons/fluent-emoji-flat--up-arrow.svg</iconset>
+                <normaloff>../HishiroDownload/icons/fluent-emoji-flat--up-arrow.svg</normaloff>../HishiroDownload/icons/fluent-emoji-flat--up-arrow.svg</iconset>
               </property>
               <property name="iconSize">
                <size>
@@ -113,12 +119,15 @@
             </item>
             <item>
              <widget class="QPushButton" name="pushButton_Down">
+              <property name="toolTip">
+               <string>Down</string>
+              </property>
               <property name="text">
                <string/>
               </property>
               <property name="icon">
                <iconset>
-                <normaloff>icons/fluent-emoji-flat--down-arrow.svg</normaloff>icons/fluent-emoji-flat--down-arrow.svg</iconset>
+                <normaloff>../HishiroDownload/icons/fluent-emoji-flat--down-arrow.svg</normaloff>../HishiroDownload/icons/fluent-emoji-flat--down-arrow.svg</iconset>
               </property>
               <property name="iconSize">
                <size>
@@ -130,12 +139,15 @@
             </item>
             <item>
              <widget class="QPushButton" name="pushButton_Edit">
+              <property name="toolTip">
+               <string>Edit</string>
+              </property>
               <property name="text">
                <string/>
               </property>
               <property name="icon">
                <iconset>
-                <normaloff>icons/fluent-color--calendar-edit-32.svg</normaloff>icons/fluent-color--calendar-edit-32.svg</iconset>
+                <normaloff>../HishiroDownload/icons/fluent-color--calendar-edit-32.svg</normaloff>../HishiroDownload/icons/fluent-color--calendar-edit-32.svg</iconset>
               </property>
               <property name="iconSize">
                <size>
@@ -147,12 +159,15 @@
             </item>
             <item>
              <widget class="QPushButton" name="pushButton_Delete">
+              <property name="toolTip">
+               <string>Delete</string>
+              </property>
               <property name="text">
                <string/>
               </property>
               <property name="icon">
                <iconset>
-                <normaloff>icons/icon-park--delete.svg</normaloff>icons/icon-park--delete.svg</iconset>
+                <normaloff>../HishiroDownload/icons/icon-park--delete.svg</normaloff>../HishiroDownload/icons/icon-park--delete.svg</iconset>
               </property>
               <property name="iconSize">
                <size>
@@ -164,12 +179,15 @@
             </item>
             <item>
              <widget class="QPushButton" name="pushButton_DeleteAll">
+              <property name="toolTip">
+               <string>Delete all</string>
+              </property>
               <property name="text">
                <string/>
               </property>
               <property name="icon">
                <iconset>
-                <normaloff>icons/flat-color-icons--delete-database.svg</normaloff>icons/flat-color-icons--delete-database.svg</iconset>
+                <normaloff>../HishiroDownload/icons/flat-color-icons--delete-database.svg</normaloff>../HishiroDownload/icons/flat-color-icons--delete-database.svg</iconset>
               </property>
               <property name="iconSize">
                <size>
@@ -205,12 +223,15 @@
               <height>23</height>
              </size>
             </property>
+            <property name="toolTip">
+             <string>Choose folder</string>
+            </property>
             <property name="text">
              <string/>
             </property>
             <property name="icon">
              <iconset>
-              <normaloff>icons/flat-color-icons--folder.svg</normaloff>icons/flat-color-icons--folder.svg</iconset>
+              <normaloff>../HishiroDownload/icons/flat-color-icons--folder.svg</normaloff>../HishiroDownload/icons/flat-color-icons--folder.svg</iconset>
             </property>
             <property name="iconSize">
              <size>
@@ -309,7 +330,7 @@
              </property>
              <property name="icon">
               <iconset>
-               <normaloff>icons/mingcute--download-fill.svg</normaloff>icons/mingcute--download-fill.svg</iconset>
+               <normaloff>../HishiroDownload/icons/mingcute--download-fill.svg</normaloff>../HishiroDownload/icons/mingcute--download-fill.svg</iconset>
              </property>
              <property name="iconSize">
               <size>
@@ -330,7 +351,7 @@
              </property>
              <property name="icon">
               <iconset>
-               <normaloff>icons/noto--pause-button.svg</normaloff>icons/noto--pause-button.svg</iconset>
+               <normaloff>../HishiroDownload/icons/noto--pause-button.svg</normaloff>../HishiroDownload/icons/noto--pause-button.svg</iconset>
              </property>
              <property name="iconSize">
               <size>
@@ -351,13 +372,21 @@
              </property>
              <property name="icon">
               <iconset>
-               <normaloff>icons/streamline-ultimate-color--road-sign-stop.svg</normaloff>icons/streamline-ultimate-color--road-sign-stop.svg</iconset>
+               <normaloff>../HishiroDownload/icons/streamline-ultimate-color--road-sign-stop.svg</normaloff>../HishiroDownload/icons/streamline-ultimate-color--road-sign-stop.svg</iconset>
              </property>
              <property name="iconSize">
               <size>
                <width>32</width>
                <height>32</height>
               </size>
+             </property>
+            </widget>
+            <widget class="QCheckBox" name="checkBox_EnableResume">
+             <property name="toolTip">
+              <string>Enable resume mode (slow but resumable)</string>
+             </property>
+             <property name="text">
+              <string>Enable Resume</string>
              </property>
             </widget>
            </widget>
