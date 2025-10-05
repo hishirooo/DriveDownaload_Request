@@ -9,43 +9,274 @@ import time
 import re
 import subprocess
 # --- DriveDownloader Thread Class ---
+import os, re, time, requests
+from PyQt6 import QtCore
+
+import os, re, time, requests
+from PyQt6 import QtCore
+
 class DownloadWorker(QtCore.QObject):
     finished = QtCore.pyqtSignal()
-    progress_update = QtCore.pyqtSignal(int)               # % của file hiện tại
+    progress_update = QtCore.pyqtSignal(int)               # % file hiện tại
     log_message = QtCore.pyqtSignal(str, str)              # (msg, level)
-    update_item_status = QtCore.pyqtSignal(int, str, str)  # (row, status, filename)
+    update_item_status = QtCore.pyqtSignal(int, str, str)  # (row, status, filename/extra)
     total_update = QtCore.pyqtSignal(str)                  # "Total: n/total"
     speed_update = QtCore.pyqtSignal(str)                  # "4.10MB/s"
 
     def __init__(self, links_data, save_path):
         super().__init__()
-        self.links_data = links_data          # [(link, row_index)]
+        self.links_data = links_data  # [(url, row_index)]
         self.save_path = save_path
         self._is_paused = False
         self._is_stopped = False
-        self._last_speed_emit = 0.0           # throttle cập nhật tốc độ
+        self._last_speed_emit = 0.0
 
-    # --- helpers ---
-    def _to_direct(self, url: str) -> str:
-        m = re.search(r"/file/d/([A-Za-z0-9_-]+)", url)
-        if m:
-            fid = m.group(1)
-            return f"https://drive.google.com/uc?id={fid}&export=download"
+    # ------- public controls -------
+    def pause(self):
+        self._is_paused = True
+        self.log_message.emit("Paused.", "INFO")
+
+    def resume(self):
+        self._is_paused = False
+        self.log_message.emit("Resumed.", "INFO")
+
+    def stop(self):
+        self._is_stopped = True
+        self.log_message.emit("Stopping...", "WARNING")
+
+    # ------- helpers -------
+    def _gdrive_id_from_url(self, url: str) -> str | None:
+        m = re.search(r"/file/d/([^/]+)/", url)
+        if m: return m.group(1)
         m = re.search(r"[?&]id=([^&]+)", url)
-        return f"https://drive.google.com/uc?id={m.group(1)}&export=download" if m else url
+        return m.group(1) if m else None
 
-    def _run_gdown(self, direct_url: str, out_folder: str):
-        # -O <folder/> => gdown tự đặt tên file
-        if not out_folder.endswith(os.sep):
-            out_folder = out_folder + os.sep
-        cmd = [sys.executable, "-m", "gdown", direct_url, "-O", out_folder, "--fuzzy"]
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, bufsize=1, encoding="utf-8", errors="replace"
-        )
-        return proc
+    def _direct_url(self, url: str) -> str:
+        fid = self._gdrive_id_from_url(url)
+        return f"https://drive.google.com/uc?export=download&id={fid}" if fid else url
 
+    def _resolve_final_url_and_filename(self, s: requests.Session, url: str) -> tuple[str, str]:
+        """
+        Trả về (final_url, filename) có thể tải binary từ Google Drive.
+        Hỗ trợ confirm qua:
+        - cookie download_warning
+        - thẻ #uc-download-link
+        - form action='https://drive.usercontent.google.com/download' + inputs
+        - href="/uc?export=download&confirm=...&id=..."
+        """
+        fid = self._gdrive_id_from_url(url)
+        if not fid:
+            # Không phải link Drive -> trả về theo headers chuẩn
+            r = s.get(url, allow_redirects=True)
+            filename = self._filename_from_headers(r, "downloaded")
+            final_url = r.url
+            r.close()
+            return final_url, filename
+
+        base = f"https://drive.google.com/uc?id={fid}&export=download"
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "*/*",
+            "Referer": "https://drive.google.com/",
+        }
+
+        # Lần 1: không stream để đọc HTML/headers
+        r = s.get(base, headers=headers, allow_redirects=True)
+
+        def redo(u, params=None):
+            try:
+                r.close()
+            except Exception:
+                pass
+            return s.get(u, headers=headers, params=params or {}, allow_redirects=True)
+
+        # 1) Nếu có cookie confirm
+        token = None
+        for k, v in r.cookies.items():
+            if k.startswith("download_warning"):
+                token = v
+                break
+        if token:
+            r = redo(base, {"confirm": token})
+
+        ctype = (r.headers.get("content-type") or "").lower()
+        html = r.text if "text/html" in ctype else ""
+
+        if html:
+            # một số thông báo lỗi thường gặp
+            if "download quota" in html.lower():
+                r.close(); raise RuntimeError("Google Drive quota exceeded.")
+            if "Sign in" in html and "accounts.google.com" in html:
+                r.close(); raise RuntimeError("File requires login (private).")
+
+            # 2) TH1: thẻ uc-download-link
+            m = re.search(r'id="uc-download-link".*?href="([^"]+)"', html, flags=re.S)
+            if m:
+                link = "https://drive.google.com" + m.group(1).replace("&amp;", "&")
+                r = redo(link)
+                ctype = (r.headers.get("content-type") or "").lower()
+                html = r.text if "text/html" in ctype else ""
+
+            # 3) TH2: FORM action tới drive.usercontent.google.com (như bạn gửi)
+            if "text/html" in ctype and html:
+                fm = re.search(
+                    r'<form[^>]+id="download-form"[^>]+action="([^"]+)"[^>]*>(.*?)</form>',
+                    html, flags=re.S | re.I
+                )
+                if fm:
+                    action = fm.group(1).replace("&amp;", "&")
+                    inner = fm.group(2)
+                    # gom các input name/value
+                    params = {}
+                    for name, val in re.findall(r'<input[^>]+name="([^"]+)"[^>]+value="([^"]*)"', inner, flags=re.I):
+                        params[name] = val
+                    # đảm bảo các tham số tối thiểu
+                    params.setdefault("id", fid)
+                    params.setdefault("export", "download")
+                    final_url = action if action.startswith("http") else ("https://drive.google.com" + action)
+                    r = redo(final_url, params)
+                    ctype = (r.headers.get("content-type") or "").lower()
+                    html = r.text if "text/html" in ctype else ""
+
+            # 4) TH3: href="/uc?export=download&confirm=...&id=..."
+            if "text/html" in ctype and html:
+                m = re.search(r'href="(/uc\?export=download[^"]+)"', html)
+                if m:
+                    link = "https://drive.google.com" + m.group(1).replace("&amp;", "&")
+                    r = redo(link)
+
+        # Đến đây kỳ vọng là phản hồi nhị phân
+        filename = None
+        cd = r.headers.get("content-disposition") or ""
+        m = re.search(r"filename\*=UTF-8''([^;]+)", cd)
+        if m:
+            filename = requests.utils.unquote(m.group(1))
+        else:
+            m = re.search(r'filename="?([^"]+)"?', cd)
+            if m:
+                filename = m.group(1)
+        if not filename:
+            mime = (r.headers.get("content-type") or "").lower()
+            ext = ".zip" if "zip" in mime else ".rar" if "rar" in mime else ".7z" if "7z" in mime else ""
+            filename = fid + ext or fid
+
+        final_url = r.url
+        r.close()
+        return final_url, filename
+
+
+
+
+    def _open_stream_with_resume(self, s: requests.Session, final_url: str, part_path: str):
+        """
+        Bước 2 (CÓ Range, stream=True):
+        Mở stream dữ liệu thực; trả về (response, total_size, start_pos).
+        """
+        start_pos = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "*/*",
+            "Referer": "https://drive.google.com/",
+        }
+        if start_pos > 0:
+            headers["Range"] = f"bytes={start_pos}-"
+
+        r = s.get(final_url, headers=headers, stream=True, allow_redirects=True)
+        r.raise_for_status()
+
+        total = None
+        if r.status_code == 206:  # Partial
+            cr = r.headers.get("Content-Range")
+            if cr:
+                m = re.search(r"/(\d+)$", cr)
+                if m:
+                    total = int(m.group(1))
+        else:
+            cl = r.headers.get("content-length")
+            total = int(cl) if cl and cl.isdigit() else None
+            if start_pos > 0:
+                # server không hỗ trợ resume -> restart
+                start_pos = 0
+
+        return r, total, start_pos
+
+    def _download_one(self, url: str, dest_dir: str, row: int) -> str:
+        os.makedirs(dest_dir, exist_ok=True)
+        s = requests.Session()
+
+        # Resolve final URL + filename (không Range)
+        final_url, filename = self._resolve_final_url_and_filename(s, url)
+        part_path = os.path.join(dest_dir, filename + ".part")
+        final_path = os.path.join(dest_dir, filename)
+
+        # Hiển thị tên file
+        self.update_item_status.emit(row, "Downloading...", filename)
+
+        while True:
+            if self._is_stopped:
+                raise RuntimeError("Stopped by user")
+
+            while self._is_paused and not self._is_stopped:
+                time.sleep(0.2)
+
+            # Mở stream có Range
+            r, total_size, start_pos = self._open_stream_with_resume(s, final_url, part_path)
+
+            downloaded = start_pos
+            t0 = time.time()
+            last_emit = self._last_speed_emit = 0.0
+
+            def emit_progress():
+                if total_size and total_size > 0:
+                    pct = int(downloaded * 100 / total_size)
+                else:
+                    # không biết total -> chỉ báo tăng dần, nhưng không vượt 99
+                    pct = min(99, int((downloaded / max(downloaded, 1)) * 100))
+                self.progress_update.emit(max(0, min(100, pct)))
+
+            emit_progress()
+            self.speed_update.emit("—")
+
+            mode = "ab" if start_pos > 0 else "wb"
+            with open(part_path, mode) as f:
+                for chunk in r.iter_content(chunk_size=256 * 1024):
+                    if self._is_stopped:
+                        r.close()
+                        raise RuntimeError("Stopped by user")
+                    if self._is_paused:
+                        r.close()
+                        break
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    downloaded += len(chunk)
+
+                    now = time.time()
+                    if now - last_emit >= 0.3:
+                        emit_progress()
+                        mbps = (downloaded - start_pos) / max(now - t0, 1e-6) / (1024 * 1024)
+                        self.speed_update.emit(f"{mbps:.2f}MB/s")
+                        last_emit = now
+
+                if self._is_paused:
+                    continue  # mở lại với Range
+
+            # Hoàn tất?
+            if total_size is None:
+                break
+            if downloaded >= total_size:
+                break
+
+        # finalize
+        self.progress_update.emit(100)
+        self.speed_update.emit("—")
+        try:
+            os.replace(part_path, final_path)
+        except Exception:
+            final_path = part_path
+        return final_path
+
+    # ------- main loop -------
     @QtCore.pyqtSlot()
     def run(self):
         total = len(self.links_data)
@@ -53,94 +284,30 @@ class DownloadWorker(QtCore.QObject):
         self.log_message.emit("Starting download process...", "INFO")
         os.makedirs(self.save_path, exist_ok=True)
 
-        for idx, (url, row) in enumerate(self.links_data, start=1):
+        for i, (url, row) in enumerate(self.links_data, start=1):
             if self._is_stopped:
                 self.log_message.emit("Download stopped by user.", "WARNING")
                 break
 
-            while self._is_paused and not self._is_stopped:
-                time.sleep(0.1)
-
-            # reset progress + speed mỗi file
             self.progress_update.emit(0)
             self.speed_update.emit("—")
             self.update_item_status.emit(row, "Downloading...", "Preparing...")
-            self.log_message.emit(f"Processing link {idx}/{total}: {url}", "INFO")
-
-            direct = self._to_direct(url)
-            proc = None
-            current_filename = None
-            self._last_speed_emit = 0.0
+            self.log_message.emit(f"Processing link {i}/{total}: {url}", "INFO")
 
             try:
-                proc = self._run_gdown(direct, self.save_path)
-                assert proc.stdout is not None
-
-                for line in proc.stdout:
-                    s = line.strip()
-
-                    # nhấn Stop
-                    if self._is_stopped:
-                        proc.terminate()
-                        raise RuntimeError("Stopped by user")
-
-                    # bắt tên file từ 'To: ...'
-                    if s.startswith("To:"):
-                        tail = s.split("To:", 1)[1].strip()
-                        current_filename = os.path.basename(tail.replace("\\", "/"))
-                        self.update_item_status.emit(row, "Downloading...", current_filename)
-                        continue
-
-                    # bắt % + tốc độ (MB/s, KB/s, GB/s...) từ dòng progress
-                    # ví dụ gdown/tqdm: "37%|█████▎ ... [00:12<00:18, 4.10MB/s]"
-                    m_pct = re.match(r"^(\d+)%\|", s)
-                    if m_pct:
-                        self.progress_update.emit(int(m_pct.group(1)))
-
-                        # cố gắng tách tốc độ nếu có: lấy phần ", 4.10MB/s]"
-                        m_speed = re.search(r"\[\s*.*?,\s*([0-9.]+\s*(?:[KMG]?B)/s)\s*\]$", s)
-                        if m_speed:
-                            now = time.time()
-                            if now - self._last_speed_emit > 0.3:  # throttle ~300ms
-                                speed = m_speed.group(1).replace(" ", "")
-                                self.speed_update.emit(speed)
-                                self._last_speed_emit = now
-                        continue
-
-                    # lọc bớt log ồn
-                    if (s == "Downloading..." or s == "" or
-                        s.startswith("From (original):") or s.startswith("From (redirected):") or
-                        s.startswith("From:") or s.startswith("To:") or
-                        s.startswith("Processing") or s.startswith("Checking")):
-                        continue
-
-                    # còn lại: ghi log
-                    self.log_message.emit(s, "INFO")
-
-                proc.wait()
-                if proc.returncode != 0:
-                    raise RuntimeError(f"gdown exited with code {proc.returncode}")
-
-                # hoàn tất file
-                self.progress_update.emit(100)
-                self.speed_update.emit("—")
-                shown = current_filename or "Downloaded file"
-                self.update_item_status.emit(row, "Completed", shown)
-                self.log_message.emit(f"✅ Downloaded: {shown}", "SUCCESS")
-
+                out = self._download_one(url, self.save_path, row)
+                name = os.path.basename(out)
+                self.update_item_status.emit(row, "Completed", name)
+                self.log_message.emit(f"✅ Downloaded: {name}", "SUCCESS")
                 done += 1
                 self.total_update.emit(f"Total: {done}/{total}")
-
             except Exception as e:
-                self.progress_update.emit(0)
-                self.speed_update.emit("—")
                 self.update_item_status.emit(row, "Failed", "Error")
                 self.log_message.emit(f"❌ Error: {e}", "ERROR")
-                if proc and proc.poll() is None:
-                    proc.kill()
 
         self.log_message.emit(f"All downloads attempted. Successfully downloaded {done} out of {total} links.", "INFO")
         self.finished.emit()
+
 
     # controls
     def pause(self):
@@ -342,36 +509,49 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
         if self.is_downloading:
             self._log_message("A download is already in progress.", "WARNING")
             return
-        
-        if not self.current_links_data:
-            self._log_message("No links available for download. Please add links.", "WARNING")
-            return
 
-        save_path = self.ui.lineEdit_DestinationFolder.text()
+        save_path = self.ui.lineEdit_DestinationFolder.text().strip()
         if not save_path:
             self._log_message("Please select a destination folder.", "ERROR")
             return
-        
-        # Ensure current_links_data is up-to-date with current table state
+
+        # Luôn đồng bộ lại danh sách từ bảng
         self._reindex_links_data()
-        
-        # Reset all table items to "Pending" before starting a new download run
+
+        # CHỈ CHỌN NHỮNG LINK CẦN TẢI: Pending hoặc Failed
+        links_to_download = []
         for r in range(self.ui.tableWidget_ListLinkDriveGoogle.rowCount()):
+            link_item   = self.ui.tableWidget_ListLinkDriveGoogle.item(r, 0)
+            status_item = self.ui.tableWidget_ListLinkDriveGoogle.item(r, 1)
+            if not link_item:
+                continue
+            status_text = status_item.text() if status_item else "Pending"
+            if status_text in ("Pending", "Failed"):
+                links_to_download.append((link_item.text(), r))
+
+        if not links_to_download:
+            self._log_message("Nothing to download (no Pending/Failed items).", "INFO")
+            return
+
+        # Reset hiển thị cho các hàng sẽ tải
+        for _, r in links_to_download:
             self.ui.tableWidget_ListLinkDriveGoogle.setItem(r, 1, QtWidgets.QTableWidgetItem("Pending"))
             self.ui.tableWidget_ListLinkDriveGoogle.setItem(r, 2, QtWidgets.QTableWidgetItem("N/A"))
 
+        # Chuẩn bị UI
         self.is_downloading = True
         self._update_download_buttons_state()
         self.ui.textEdit_Log.clear()
         self.ui.progressBar.setValue(0)
+        self.ui.label_Speed.setText("Speed: —")
+        self.ui.label_Total.setText(f"Total: 0/{len(links_to_download)}")
 
-        # Create QThread and Worker
+        # Tạo thread & worker chỉ với các link cần tải
         self.download_thread = QtCore.QThread()
-        # Pass a copy of current_links_data to worker to prevent modifications while running
-        self.worker = DownloadWorker(list(self.current_links_data), save_path) 
+        self.worker = DownloadWorker(links_to_download, save_path)
         self.worker.moveToThread(self.download_thread)
 
-        # Connect signals and slots
+        # Kết nối signals
         self.download_thread.started.connect(self.worker.run)
         self.worker.finished.connect(self.download_thread.quit)
         self.worker.finished.connect(self.worker.deleteLater)
@@ -382,16 +562,15 @@ class DriveDownloaderMainWindow(QtWidgets.QWidget):
         self.worker.log_message.connect(self._log_message)
         self.worker.update_item_status.connect(self._update_table_item_status)
         self.worker.total_update.connect(lambda t: self.ui.label_Total.setText(t))
-        self.worker.speed_update.connect(lambda s: self.ui.label_Speed.setText(f"Speed: {s}"))
-        # khi bắt đầu:
-        self.ui.label_Total.setText(f"Total: 0/{len(self.current_links_data)}")
-        # Start the thread
-        
-        self.ui.label_Speed.setText("Speed: —")
-        self.ui.label_Total.setText(f"Total: 0/{len(self.current_links_data)}")
+        # nếu có label_Speed:
+        try:
+            self.worker.speed_update.connect(lambda s: self.ui.label_Speed.setText(f"Speed: {s}"))
+        except Exception:
+            pass
 
         self.download_thread.start()
-        self._log_message("Download initiated.", "INFO")
+        self._log_message(f"Download initiated. {len(links_to_download)} item(s).", "INFO")
+
 
 
     def _download_finished(self):
